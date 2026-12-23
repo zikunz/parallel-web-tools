@@ -9,6 +9,7 @@ import polars as pl
 from parallel_web_tools.core import InputSchema, parse_input_and_output_models, run_tasks
 from parallel_web_tools.core.batch import create_task_group
 from parallel_web_tools.core.sql_utils import quote_identifier
+from parallel_web_tools.processors.utils import rows_to_dataframe
 
 
 def process_duckdb(
@@ -24,7 +25,8 @@ def process_duckdb(
     target_quoted = quote_identifier(schema.target)
 
     with duckdb.connect(duckdb_file) as con:
-        data = con.sql(f"SELECT * from {source_quoted}").pl().to_dicts()
+        source = con.sql(f"SELECT * from {source_quoted}").pl()
+        data = source.to_dicts()
 
         if no_wait:
             return create_task_group(
@@ -36,7 +38,11 @@ def process_duckdb(
         )
 
         # Write output_rows to the target table
-        df = pl.DataFrame(output_rows)  # noqa: F841
+        df = rows_to_dataframe(output_rows)
+        # Nulls have no type, and large unsigned integers become Int128, which DuckDB cannot read.
+        # Take the type of such columns from the source.
+        unclear = (pl.Null, pl.Int128)
+        df = df.cast({name: dtype for name, dtype in source.schema.items() if df.schema.get(name) in unclear})
         con.sql(f"CREATE OR REPLACE TABLE {target_quoted} AS SELECT * FROM df")
 
     return None

@@ -1,16 +1,17 @@
 """BigQuery processor for data enrichment."""
 
+import json
 import logging
 import os
 from typing import Any
 
-import polars as pl
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import String, create_engine, inspect, text
 from sqlalchemy.engine.base import Connection
 
 from parallel_web_tools.core import InputSchema, parse_input_and_output_models, run_tasks
 from parallel_web_tools.core.batch import create_task_group
 from parallel_web_tools.core.sql_utils import validate_table_name
+from parallel_web_tools.processors.utils import rows_to_dataframe
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,6 @@ def process_bigquery(
     output_rows = run_tasks(
         data, InputModel, OutputModel, schema.processor, previous_interaction_id=previous_interaction_id
     )
-    df = pl.DataFrame(output_rows)
 
     _project, dataset, table = split_bq_name(schema.target)
     insp = inspect(engine)
@@ -74,6 +74,18 @@ def process_bigquery(
 
     logger.info(f"Table exists? {exists}")
 
+    # Runs append to the target, so source values have to fit its columns. In a new table those are strings.
+    source_only = InputModel.model_fields.keys() - OutputModel.model_fields.keys()
+    types: dict[str, Any] = dict.fromkeys(source_only, String())
+    if exists:
+        columns = insp.get_columns(table, schema=dataset)
+        types |= {column["name"]: column["type"] for column in columns if column["name"] in source_only}
+    for row in output_rows:
+        for name, column_type in types.items():
+            if isinstance(column_type, String) and not isinstance(row[name], str | None):
+                row[name] = json.dumps(row[name], ensure_ascii=False)
+
+    df = rows_to_dataframe(output_rows)
     df.write_database(
         table_name=schema.target,
         connection=engine,
@@ -81,6 +93,7 @@ def process_bigquery(
         if_table_exists="append",
         engine_options={
             "chunksize": 10_000,  # tune
+            "dtype": types,
         },
     )
 

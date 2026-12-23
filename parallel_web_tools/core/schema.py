@@ -3,9 +3,9 @@
 from dataclasses import dataclass, fields
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, WithJsonSchema, create_model, model_validator
 
 
 class ParseError(Exception):
@@ -155,19 +155,35 @@ def parse_schema(schema: dict[str, Any]) -> InputSchema:
         raise ParseError(f"Failed to parse schema. Schema must match {fields(InputSchema)}", e) from e
 
 
+class SourceRow(BaseModel):
+    """A source row that comes back with the result of its run.
+
+    The run is already paid for, so a column that the row does not have is None, not an error.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing_columns(cls, row: Any) -> Any:
+        return dict.fromkeys(cls.model_fields) | row if isinstance(row, dict) else row
+
+
+# For the same reason a source value can have any type. The API still gets each column described as a string.
+SourceValue = Annotated[Any, WithJsonSchema({"type": "string"})]
+
+
 def parse_input_and_output_models(
     schema: InputSchema,
 ) -> tuple[type[BaseModel], type[BaseModel]]:
     """Create Pydantic models from schema."""
     # Build field definitions with proper typing for create_model
     input_fields: dict[str, Any] = {
-        col.name: (str, Field(description=col.description)) for col in schema.source_columns
+        col.name: (SourceValue, Field(description=col.description)) for col in schema.source_columns
     }
     output_fields: dict[str, Any] = {
         col.name: (TYPE_MAP.get(col.type, str), Field(description=col.description)) for col in schema.enriched_columns
     }
 
-    InputModel = create_model("InputModel", **input_fields)
+    InputModel = create_model("InputModel", __base__=SourceRow, **input_fields)
     OutputModel = create_model("OutputModel", **output_fields)
 
     return InputModel, OutputModel

@@ -1,7 +1,9 @@
 """Tests for the core.batch module."""
 
+import csv
 import json
 import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,6 +20,9 @@ from parallel_web_tools.core.batch import (
     poll_task_group,
     run_tasks,
 )
+from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+from parallel_web_tools.processors.csv import process_csv
+from parallel_web_tools.processors.json import process_json
 
 
 class TestResolveApiKey:
@@ -839,6 +844,185 @@ class TestRunTasks:
         # Check batch_id and timestamp are added
         assert "batch_id" in results[0]
         assert "insertion_timestamp" in results[0]
+
+
+@pytest.fixture
+def completed_runs():
+    """Patch the client so that every run completes with the same answer."""
+    events = []
+
+    def add_runs(taskgroup_id, *, default_task_spec, inputs):
+        run_ids = [f"run_{len(events) + i}" for i in range(len(inputs))]
+        for run_id, run in zip(run_ids, inputs, strict=True):
+            events.append(
+                SimpleNamespace(
+                    type="task_run.state",
+                    run=SimpleNamespace(run_id=run_id, status="completed", error=None),
+                    input=SimpleNamespace(input=run["input"]),
+                    output=SimpleNamespace(content=client.answer),
+                )
+            )
+        return SimpleNamespace(run_ids=run_ids)
+
+    client = mock.MagicMock(answer={"ceo": "Ada"})
+    client.task_group.add_runs.side_effect = add_runs
+    client.task_group.retrieve.side_effect = lambda taskgroup_id: SimpleNamespace(
+        status=SimpleNamespace(
+            is_active=False, num_task_runs=len(events), task_run_status_counts={"completed": len(events)}
+        )
+    )
+    client.task_group.get_runs.return_value = events
+    with mock.patch("parallel_web_tools.core.batch.create_client", return_value=client):
+        yield client
+
+
+class TestSourceValues:
+    """A completed run must reach the target whatever its source values are."""
+
+    COLUMNS = [Column("company", "Company name"), Column("employees", "Headcount")]
+    ENRICHED = [Column("ceo", "CEO name")]
+
+    def test_json_rows_keep_their_values(self, tmp_path, completed_runs):
+        source, target = tmp_path / "in.json", tmp_path / "out.json"
+        employees = ["120", 120, None, {"min": 100, "max": 200}]
+        rows = [*({"company": "Acme", "employees": value} for value in employees), {"company": "Acme"}]
+        source.write_text(json.dumps(rows))
+
+        process_json(InputSchema(str(source), str(target), SourceType.JSON, self.COLUMNS, self.ENRICHED))
+
+        results = json.loads(target.read_text())
+        assert [row["employees"] for row in results] == [*employees, None]
+        assert {(row["company"], row["ceo"]) for row in results} == {("Acme", "Ada")}
+        sent = completed_runs.task_group.add_runs.call_args.kwargs["inputs"]
+        assert [run["input"] for run in sent] == rows
+
+    def test_input_schema_sent_to_the_api(self, tmp_path, completed_runs):
+        source = tmp_path / "in.json"
+        source.write_text(json.dumps([{"company": "Acme", "employees": 120}]))
+
+        process_json(InputSchema(str(source), "", SourceType.JSON, self.COLUMNS, self.ENRICHED), no_wait=True)
+
+        task_spec = completed_runs.task_group.add_runs.call_args.kwargs["default_task_spec"]
+        assert task_spec["input_schema"]["json_schema"] == {
+            "properties": {
+                "company": {"description": "Company name", "title": "Company", "type": "string"},
+                "employees": {"description": "Headcount", "title": "Employees", "type": "string"},
+            },
+            "required": ["company", "employees"],
+            "title": "InputModel",
+            "type": "object",
+        }
+
+    def test_csv_row_with_fewer_cells_than_the_header(self, tmp_path, completed_runs):
+        source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+        source.write_text("company,employees\nAcme\n")
+
+        process_csv(InputSchema(str(source), str(target), SourceType.CSV, self.COLUMNS, self.ENRICHED))
+
+        with open(target) as f:
+            (result,) = csv.DictReader(f)
+        assert (result["company"], result["employees"], result["ceo"]) == ("Acme", "", "Ada")
+
+    def test_duckdb_column_that_starts_with_nulls(self, tmp_path, completed_runs, monkeypatch):
+        duckdb = pytest.importorskip("duckdb")
+        from parallel_web_tools.processors.duckdb import process_duckdb
+
+        database = str(tmp_path / "companies.duckdb")
+        monkeypatch.setenv("DUCKDB_FILE", database)
+        with duckdb.connect(database) as con:
+            con.sql(
+                "CREATE TABLE companies AS SELECT 'c' || i AS company, NULL::INTEGER AS employees FROM range(150) t(i)"
+            )
+            con.sql("INSERT INTO companies VALUES ('last', 7)")
+
+        process_duckdb(InputSchema("companies", "enriched", SourceType.DUCKDB, self.COLUMNS, self.ENRICHED))
+
+        with duckdb.connect(database) as con:
+            assert con.sql("SELECT count(*), max(employees) FROM enriched").fetchone() == (151, 7)
+
+    def test_duckdb_types_that_values_do_not_tell(self, tmp_path, completed_runs, monkeypatch):
+        duckdb = pytest.importorskip("duckdb")
+        from parallel_web_tools.processors.duckdb import process_duckdb
+
+        database = str(tmp_path / "companies.duckdb")
+        monkeypatch.setenv("DUCKDB_FILE", database)
+        with duckdb.connect(database) as con:
+            con.sql("CREATE TABLE companies AS SELECT (2**63 + 1)::UBIGINT AS id, NULL::VARCHAR AS website")
+        completed_runs.answer = {"revenue": None}
+
+        columns, enriched = [Column("id", "ID"), Column("website", "Website")], [Column("revenue", "", "int | None")]
+        process_duckdb(InputSchema("companies", "enriched", SourceType.DUCKDB, columns, enriched))
+
+        with duckdb.connect(database) as con:
+            assert con.sql("SELECT typeof(id), typeof(website), id::VARCHAR FROM enriched").fetchone() == (
+                "UBIGINT",
+                "VARCHAR",
+                con.sql("SELECT id::VARCHAR FROM companies").fetchone()[0],
+            )
+
+    def test_datetimes_with_and_without_a_time_zone(self):
+        pytest.importorskip("polars")
+        from parallel_web_tools.processors.utils import rows_to_dataframe
+
+        founded = datetime(1989, 5, 17, tzinfo=timezone.utc)
+        rows = [{"founded": founded}] * 100 + [{"founded": founded.replace(tzinfo=None)}]
+
+        assert rows_to_dataframe(rows)["founded"].to_list() == [founded] * 101
+
+    def test_bigquery_columns_keep_their_types(self, tmp_path, completed_runs, monkeypatch):
+        """Runs append to the same table. SQLite stands in for BigQuery."""
+        sqlalchemy = pytest.importorskip("sqlalchemy")
+        from parallel_web_tools.processors import bigquery
+
+        engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'companies.db'}")
+        rows = [
+            *[{"company": "Acme", "employees": None, "founded": None}] * 101,
+            {"company": {"name": "Ørsted"}, "employees": 120, "founded": 1989},
+        ]
+        monkeypatch.setattr(bigquery, "create_engine", lambda url: engine)
+        monkeypatch.setattr(bigquery, "fetch_all", lambda conn, table: rows)
+        completed_runs.answer = {"ceo": "Ada", "founded": "1989-05-17"}
+
+        founded = Column("founded", "Founding date", "date")  # A source column that is enriched again.
+        source_columns, enriched_columns = [*self.COLUMNS, founded], [*self.ENRICHED, founded]
+        bigquery.process_bigquery(
+            InputSchema("companies", "enriched", SourceType.BIGQUERY, source_columns, enriched_columns)
+        )
+
+        types = {column["name"]: str(column["type"]) for column in sqlalchemy.inspect(engine).get_columns("enriched")}
+        assert (types["company"], types["employees"], types["founded"]) == ("VARCHAR", "VARCHAR", "DATE")
+        with engine.connect() as conn:
+            stored = conn.execute(sqlalchemy.text("SELECT company, employees, founded FROM enriched")).all()
+        assert [tuple(row) for row in stored] == [
+            *[("Acme", None, "1989-05-17")] * 101,
+            ('{"name": "Ørsted"}', "120", "1989-05-17"),
+        ]
+
+    @pytest.mark.parametrize(("column_type", "written"), [("TEXT", "120"), ("INTEGER", 120)])
+    def test_bigquery_values_fit_the_columns_of_the_target(
+        self, tmp_path, completed_runs, monkeypatch, column_type, written
+    ):
+        """BigQuery rejects text for an integer column and the other way round. SQLite would convert both."""
+        sqlalchemy = pytest.importorskip("sqlalchemy")
+        from parallel_web_tools.processors import bigquery
+
+        engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'companies.db'}")
+        with engine.begin() as conn:
+            conn.execute(sqlalchemy.text(f"CREATE TABLE enriched (company TEXT, employees {column_type}, ceo TEXT)"))
+        writes = []
+        monkeypatch.setattr(bigquery, "create_engine", lambda url: engine)
+        monkeypatch.setattr(bigquery, "fetch_all", lambda conn, table: [{"company": "Acme", "employees": 120}])
+        monkeypatch.setattr("polars.DataFrame.write_database", lambda df, **kwargs: writes.append((df, kwargs)))
+
+        bigquery.process_bigquery(
+            InputSchema("companies", "enriched", SourceType.BIGQUERY, self.COLUMNS, self.ENRICHED)
+        )
+
+        ((df, kwargs),) = writes
+        assert df["employees"].to_list() == [written]
+        # Without the type, a column of nulls would be sent as strings. Enriched values bring their own type.
+        types = {name: str(type_) for name, type_ in kwargs["engine_options"]["dtype"].items()}
+        assert types == {"company": "TEXT", "employees": column_type}
 
 
 class TestCreateTaskGroup:
