@@ -27,6 +27,7 @@ from parallel.types.decision_response import (
 )
 from parallel.types.decision_state_param import DecisionStateParam
 from rich.console import Console
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -104,7 +105,8 @@ logger = logging.getLogger(__name__)
 # Suppress noisy HTTP request logging from httpx
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
-console = Console()
+# Text from the web can contain codes like :id:, which are not meant as emoji.
+console = Console(emoji=False)
 
 # Parallel wordmark — rendered from white-parallel-text-1080.png
 # using half-block characters (▀▄█) for terminal display
@@ -260,7 +262,7 @@ def _handle_error(
         error_data = {"error": {"message": message, "type": type(error).__name__}}
         print(json.dumps(error_data, indent=2))
     else:
-        console.print(f"[bold red]{prefix}: {message}[/bold red]")
+        console.print(f"{prefix}: {message}", style="bold red", markup=False, highlight=False, soft_wrap=True)
     sys.exit(exit_code)
 
 
@@ -667,7 +669,7 @@ def login(output_json: bool, no_browser: bool):
         console.print("Starting device authorization...\n")
         console.print(f"To authenticate, visit: {info.verification_uri}")
         console.print(f"And enter code: {info.user_code}\n")
-        console.print(f"Or open: {enriched_uri}\n")
+        console.print(f"Or open: {enriched_uri}\n", soft_wrap=True)
         console.print(f"Waiting for authorization (expires in {info.expires_in // 60} minutes)...")
 
         if no_browser:
@@ -1461,13 +1463,14 @@ def search(
         if not output_json:
             console.print(f"[bold green]Found {len(result.results)} results[/bold green]\n")
             for i, r in enumerate(result.results, 1):
-                console.print(f"[bold cyan]{i}. {r.title}[/bold cyan]")
-                console.print(f"   [link={r.url}]{r.url}[/link]")
+                console.print(f"{i}. {r.title}", style="bold cyan", markup=False, highlight=False)
+                console.print("   ", end="")
+                console.print(r.url, style=Style(link=r.url), markup=False, soft_wrap=True)
                 if r.publish_date:
                     console.print(f"   [dim]Published: {r.publish_date}[/dim]")
                 if r.excerpts:
                     excerpt = r.excerpts[0][:200] + "..." if len(r.excerpts[0]) > 200 else r.excerpts[0]
-                    console.print(f"   [dim]{excerpt}[/dim]")
+                    console.print(f"   {excerpt}", style="dim", markup=False)
                 console.print()
 
     except Exception as e:
@@ -1598,7 +1601,7 @@ def _print_decision(result: DecisionResponse) -> None:
         console.print("Citations:")
         for citation in result.citations:
             line = f"{citation.title} — {citation.url}" if citation.title else citation.url
-            console.print(line, markup=False, highlight=False)
+            console.print(line, markup=False, highlight=False, soft_wrap=True)
     console.print(f"decision_id: {result.decision_id}", markup=False, highlight=False)
 
 
@@ -1850,20 +1853,20 @@ def extract(
             console.print(f"[bold green]Extracted {len(result.results)} page(s)[/bold green]\n")
 
             for r in result.results:
-                console.print(f"[bold cyan]{r.title}[/bold cyan]")
-                console.print(f"[link={r.url}]{r.url}[/link]\n")
+                console.print(f"{r.title}", style="bold cyan", markup=False, highlight=False)
+                console.print(f"{r.url}\n", style=Style(link=r.url), markup=False, soft_wrap=True)
 
                 if not no_excerpts and hasattr(r, "excerpts") and r.excerpts:
                     console.print("[dim]Excerpts:[/dim]")
                     for excerpt in r.excerpts[:3]:
                         text = excerpt[:300] + "..." if len(excerpt) > 300 else excerpt
-                        console.print(f"  {text}")
+                        console.print(f"  {text}", markup=False)
                     console.print()
 
                 if hasattr(r, "full_content") and r.full_content:
                     console.print("[dim]Full content:[/dim]")
                     content = r.full_content[:1000] + "..." if len(r.full_content) > 1000 else r.full_content
-                    console.print(content)
+                    console.print(content, markup=False)
                     console.print()
 
     except Exception as e:
@@ -2050,20 +2053,22 @@ def enrich_run(
                     print(json.dumps(dry_run_data, indent=2))
                 else:
                     console.print("[bold]Dry run — no API calls will be made[/bold]\n")
-                    console.print(f"  [bold]Source:[/bold]      {source_display} ({source_type})")
+                    console.print("  [bold]Source:[/bold]     ", Text(f"{source_display} ({source_type})"))
                     if row_count is not None:
                         console.print(f"  [bold]Rows:[/bold]        {row_count}")
-                    console.print(f"  [bold]Target:[/bold]      {target}")
+                    console.print("  [bold]Target:[/bold]     ", Text(target))
                     console.print(f"  [bold]Processor:[/bold]   {final_processor}")
                     console.print(f"  [bold]Input cols:[/bold]  {len(src_cols)}")
                     for col in src_cols:
-                        console.print(f"    [dim]- {col['name']}: {col.get('description', '')}[/dim]")
+                        console.print(f"    - {col['name']}: {col.get('description', '')}", style="dim", markup=False)
                     if enr_cols:
                         console.print(f"  [bold]Output cols:[/bold] {len(enr_cols)}")
                         for col in enr_cols:
-                            console.print(f"    [dim]- {col['name']}: {col.get('description', '')}[/dim]")
+                            console.print(
+                                f"    - {col['name']}: {col.get('description', '')}", style="dim", markup=False
+                            )
                     else:
-                        console.print(f"  [bold]Intent:[/bold]     {intent}")
+                        console.print("  [bold]Intent:[/bold]    ", Text(str(intent)))
                         console.print("  [dim]Output columns will be suggested by AI at runtime[/dim]")
                 return
 
@@ -2077,7 +2082,9 @@ def enrich_run(
             )
 
             if not output_json:
-                console.print(f"[bold cyan]Running enrichment: {source} -> {target}[/bold cyan]\n")
+                console.print(
+                    f"Running enrichment: {source} -> {target}\n", style="bold cyan", markup=False, highlight=False
+                )
             result = run_enrichment_from_dict(config, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
 
         if no_wait and result:
@@ -2085,7 +2092,7 @@ def enrich_run(
                 print(json.dumps(result, indent=2))
             else:
                 console.print(f"\n[bold green]Task group created: {result['taskgroup_id']}[/bold green]")
-                console.print(f"Track progress: {result['url']}")
+                console.print(f"Track progress: {result['url']}", soft_wrap=True)
                 console.print(f"[dim]Runs: {result['num_runs']}[/dim]")
                 console.print("\n[dim]Use 'parallel-cli enrich status <id>' to check status[/dim]")
                 console.print("[dim]Use 'parallel-cli enrich poll <id>' to wait for results[/dim]")
@@ -2225,21 +2232,21 @@ def enrich_suggest(intent: str, source_columns: str | None, output_json: bool):
             print(json.dumps(result, indent=2))
         else:
             if result.get("title"):
-                console.print(f"[bold]Task: {result['title']}[/bold]\n")
+                console.print(f"Task: {result['title']}\n", style="bold", markup=False)
 
             console.print(f"[bold green]Recommended Processor:[/bold green] {result['processor']}\n")
 
             console.print("[bold green]Suggested Output Columns:[/bold green]")
             for col in result["enriched_columns"]:
-                console.print(f"  [cyan]{col['name']}[/cyan] ({col['type']}): {col['description']}")
+                console.print(Text(f"  {col['name']}", "cyan"), f"({col['type']}): {col['description']}", markup=False)
 
             if result.get("warnings"):
                 console.print("\n[yellow]Warnings:[/yellow]")
                 for warning in result["warnings"]:
-                    console.print(f"  {warning}")
+                    console.print(f"  {warning}", markup=False)
 
             console.print("\n[dim]JSON (for --enriched-columns):[/dim]")
-            console.print(json.dumps(result["enriched_columns"]))
+            console.print(json.dumps(result["enriched_columns"]), markup=False, soft_wrap=True)
 
     except Exception as e:
         _handle_error(e, output_json=output_json)
@@ -2278,7 +2285,7 @@ def enrich_status(taskgroup_id: str, output_json: bool):
             console.print(f"[bold]Task Group:[/bold] {taskgroup_id}")
             console.print(f"[bold]Status:[/bold] [{status_color}]{status_label}[/{status_color}]")
             console.print(f"[bold]Progress:[/bold] {completed} completed, {failed} failed / {total} total")
-            console.print(f"[bold]URL:[/bold] {result['url']}")
+            console.print(f"[bold]URL:[/bold] {result['url']}", soft_wrap=True)
 
             if status_label == "completed":
                 console.print("\n[dim]Use 'parallel-cli enrich poll <id>' to retrieve results[/dim]")
@@ -2308,7 +2315,8 @@ def enrich_poll(
         if not output_json:
             console.print(f"[bold cyan]Polling task group: {taskgroup_id}[/bold cyan]")
             console.print(
-                f"[dim]Track progress: https://platform.parallel.ai/view/task-run-group/{taskgroup_id}[/dim]\n"
+                f"[dim]Track progress: https://platform.parallel.ai/view/task-run-group/{taskgroup_id}[/dim]\n",
+                soft_wrap=True,
             )
 
         start_time = time.time()
@@ -2436,7 +2444,7 @@ def enrich_deploy(
                 dataset_id=dataset,
             )
             console.print("\n[bold green]Deployment complete![/bold green]")
-            console.print(f"\nFunction URL: {result['function_url']}")
+            console.print(f"\nFunction URL: {result['function_url']}", soft_wrap=True)
             console.print("\n[cyan]Example query:[/cyan]")
             console.print(result["example_query"])
         except Exception as e:
@@ -2448,7 +2456,7 @@ def enrich_deploy(
             from parallel_web_tools.integrations.snowflake import deploy_parallel_functions
         except ImportError:
             console.print("[bold red]Error: Snowflake deployment is not available in the standalone CLI.[/bold red]")
-            console.print("\nInstall via pip: [cyan]pip install parallel-web-tools[snowflake][/cyan]")
+            console.print("\nInstall via pip: [cyan]pip install parallel-web-tools\\[snowflake][/cyan]")
             raise click.Abort() from None
 
         console.print(f"[bold cyan]Deploying to Snowflake account {account}...[/bold cyan]\n")
@@ -2645,7 +2653,7 @@ def research_run(
             print(json.dumps(dry_run_data, indent=2))
         else:
             console.print("[bold]Dry run — no API calls will be made[/bold]\n")
-            console.print(f"  [bold]Query:[/bold]     {dry_run_data['query']}")
+            console.print("  [bold]Query:[/bold]    ", Text(dry_run_data["query"]))
             console.print(f"  [bold]Length:[/bold]    {len(query)} chars")
             console.print(f"  [bold]Processor:[/bold] {processor}")
             console.print(f"  [bold]Schema:[/bold]    {output_schema}")
@@ -2677,7 +2685,7 @@ def research_run(
                 console.print(f"\n[bold green]Task created: {result['run_id']}[/bold green]")
                 if result.get("interaction_id"):
                     console.print(f"Interaction ID: {result['interaction_id']}")
-                console.print(f"Track progress: {result['result_url']}")
+                console.print(f"Track progress: {result['result_url']}", soft_wrap=True)
                 console.print("\n[dim]Use 'parallel-cli research status <run_id>' to check status[/dim]")
                 console.print("[dim]Use 'parallel-cli research poll <run_id>' to fetch and save results[/dim]")
                 console.print("[dim]Use '--previous-interaction-id' on a new run to continue this research[/dim]")
@@ -2707,7 +2715,8 @@ def research_run(
                 if status == "created":
                     console.print(f"[green]Task created: {run_id}[/green]")
                     console.print(
-                        f"[dim]Track progress: https://platform.parallel.ai/play/deep-research/{run_id}[/dim]\n"
+                        f"[dim]Track progress: https://platform.parallel.ai/play/deep-research/{run_id}[/dim]\n",
+                        soft_wrap=True,
                     )
                 else:
                     console.print(f"[dim]Status: {status} ({elapsed_str})[/dim]")
@@ -2765,7 +2774,7 @@ def research_status(run_id: str, output_json: bool):
             console.print(f"[bold]Task:[/bold] {run_id}")
             console.print(f"[bold]Interaction ID:[/bold] {result.get('interaction_id', run_id)}")
             console.print(f"[bold]Status:[/bold] [{status_color}]{status}[/{status_color}]")
-            console.print(f"[bold]URL:[/bold] {result['result_url']}")
+            console.print(f"[bold]URL:[/bold] {result['result_url']}", soft_wrap=True)
 
             if status == "completed":
                 console.print("\n[dim]Use 'parallel-cli research poll <run_id>' to retrieve results[/dim]")
@@ -2814,7 +2823,9 @@ def research_poll(
     try:
         if not output_json:
             console.print(f"[bold cyan]Polling task: {run_id}[/bold cyan]")
-            console.print(f"[dim]Track progress: https://platform.parallel.ai/play/deep-research/{run_id}[/dim]")
+            console.print(
+                f"[dim]Track progress: https://platform.parallel.ai/play/deep-research/{run_id}[/dim]", soft_wrap=True
+            )
             planned_base = _resolve_research_base_path(output_base, run_id)
             console.print(f"[dim]Will save to: {planned_base}.json (+.md for text schema)[/dim]\n")
 
@@ -3088,7 +3099,7 @@ def _save_and_display_research(
     console.print("\n[bold green]Research Complete![/bold green]")
     console.print(f"[dim]Task: {run_id}[/dim]")
     console.print(f"[dim]Interaction ID: {result.get('interaction_id')}[/dim]")
-    console.print(f"[dim]URL: {result.get('result_url')}[/dim]\n")
+    console.print(f"[dim]URL: {result.get('result_url')}[/dim]\n", soft_wrap=True)
 
     summary = _extract_executive_summary(content) if content else None
     if summary:
@@ -3209,18 +3220,20 @@ def findall_run(
                 print(json.dumps(dry_run_data, indent=2, default=str))
             else:
                 console.print("[bold]Dry run — schema ingested, no run created[/bold]\n")
-                console.print(f"  [bold]Entity type:[/bold]  {dry_run_data['entity_type']}")
+                console.print("  [bold]Entity type:[/bold] ", Text(str(dry_run_data["entity_type"])))
                 console.print(f"  [bold]Generator:[/bold]    {generator} ({FINDALL_GENERATORS[generator]})")
                 console.print(f"  [bold]Match limit:[/bold]  {match_limit}")
                 conditions = dry_run_data["match_conditions"]
                 console.print(f"  [bold]Conditions:[/bold]   {len(conditions)}")
                 for mc in conditions:
-                    console.print(f"    [dim]- {mc.get('name', '')}: {mc.get('description', '')}[/dim]")
+                    console.print(f"    - {mc.get('name', '')}: {mc.get('description', '')}", style="dim", markup=False)
                 enrichments = dry_run_data["enrichments"]
                 if enrichments:
                     console.print(f"  [bold]Enrichments:[/bold]  {len(enrichments)}")
                     for e in enrichments:
-                        console.print(f"    [dim]- {e.get('name', '')}: {e.get('description', '')}[/dim]")
+                        console.print(
+                            f"    - {e.get('name', '')}: {e.get('description', '')}", style="dim", markup=False
+                        )
             return
 
         if no_wait:
@@ -3233,12 +3246,12 @@ def findall_run(
             if not output_json:
                 entity_type = schema.get("entity_type", "entities")
                 conditions = schema.get("match_conditions", [])
-                console.print(f"[green]Entity type:[/green] {entity_type}")
+                console.print("[green]Entity type:[/green]", Text(str(entity_type)))
                 console.print(f"[green]Match conditions:[/green] {len(conditions)}")
                 for mc in conditions:
                     name = mc.get("name", "")
                     desc = mc.get("description", "")
-                    console.print(f"  [dim]- {name}: {desc}[/dim]")
+                    console.print(f"  - {name}: {desc}", style="dim", markup=False)
                 console.print(f"\n[dim]Creating run with generator={generator}, match_limit={match_limit}...[/dim]")
 
             result = create_findall_run(
@@ -3286,7 +3299,9 @@ def findall_run(
 
                 if status == "ingested":
                     entity_type = metrics.get("entity_type", "")
-                    console.print(f"[green]Schema ready - entity type: {entity_type}[/green]")
+                    console.print(
+                        f"Schema ready - entity type: {entity_type}", style="green", markup=False, highlight=False
+                    )
                 elif status == "created":
                     console.print(f"[green]Run created: {findall_id}[/green]\n")
                 else:
@@ -3348,14 +3363,14 @@ def findall_ingest(objective: str, output_json: bool):
         if output_json:
             print(json.dumps(schema, indent=2, default=str))
         else:
-            console.print(f"[bold]Entity type:[/bold] {schema.get('entity_type', 'unknown')}")
+            console.print("[bold]Entity type:[/bold]", Text(str(schema.get("entity_type", "unknown"))))
             console.print(f"[bold]Generator:[/bold]   {schema.get('generator', 'core')}")
             conditions = schema.get("match_conditions", [])
             console.print(f"\n[bold]Match conditions ({len(conditions)}):[/bold]")
             for mc in conditions:
                 name = mc.get("name", "")
                 desc = mc.get("description", "")
-                console.print(f"  [cyan]{name}[/cyan]: {desc}")
+                console.print(Text(f"  {name}", "cyan"), f": {desc}", sep="", markup=False)
 
             enrichments = schema.get("enrichments") or []
             if enrichments:
@@ -3363,7 +3378,7 @@ def findall_ingest(objective: str, output_json: bool):
                 for e in enrichments:
                     name = e.get("name", "")
                     desc = e.get("description", "")
-                    console.print(f"  [cyan]{name}[/cyan]: {desc}")
+                    console.print(Text(f"  {name}", "cyan"), f": {desc}", sep="", markup=False)
 
             console.print("\n[dim]Use 'parallel-cli findall run' to start a run with this schema[/dim]")
             console.print("[dim]Use --json to get machine-readable output for programmatic use[/dim]")
@@ -3440,9 +3455,9 @@ def findall_entity_search(
 
                 for c in entities:
                     table.add_row(
-                        c.get("name", ""),
-                        c.get("url", ""),
-                        (c.get("description", "") or "")[:50],
+                        Text(c.get("name") or ""),
+                        Text(c.get("url") or ""),
+                        Text((c.get("description") or "")[:50]),
                     )
 
                 console.print(table)
@@ -3702,7 +3717,7 @@ def findall_schema(findall_id: str, output_file: str | None, output_json: bool):
 
         if not output_json:
             console.print(f"[bold]Schema for:[/bold] {findall_id}")
-            console.print(f"\n{json.dumps(result, indent=2, default=str)}")
+            console.print(f"\n{json.dumps(result, indent=2, default=str)}", markup=False, soft_wrap=True)
             if not output_file:
                 console.print("\n[dim]Use -o to save schema to a file for reuse[/dim]")
 
@@ -3759,9 +3774,9 @@ def _output_findall_result(
 
             for c in matched:
                 table.add_row(
-                    c.get("name", ""),
-                    c.get("url", ""),
-                    (c.get("description", "") or "")[:50],
+                    Text(c.get("name") or ""),
+                    Text(c.get("url") or ""),
+                    Text((c.get("description") or "")[:50]),
                 )
 
             console.print(table)
@@ -3903,7 +3918,7 @@ def monitor_create(
             console.print(f"[dim]Type: {result.get('type', monitor_type)}[/dim]")
             console.print(f"[dim]Frequency: {result.get('frequency', frequency)}[/dim]")
             if query:
-                console.print(f"[dim]Query: {query}[/dim]")
+                console.print(f"Query: {query}", style="dim", markup=False)
             if task_run_id:
                 console.print(f"[dim]Task run: {task_run_id}[/dim]")
             if webhook:
@@ -3979,7 +3994,7 @@ def monitor_list(
                 table.add_row(
                     m.get("monitor_id", ""),
                     m.get("type", ""),
-                    str(tracked)[:50],
+                    Text(str(tracked)[:50]),
                     m.get("frequency", ""),
                     m.get("status", ""),
                 )
@@ -4013,7 +4028,7 @@ def monitor_get(monitor_id: str, output_json: bool):
             console.print(f"[bold]Status:[/bold]     {result.get('status', '')}")
             console.print(f"[bold]Processor:[/bold]  {result.get('processor', '')}")
             if query := settings.get("query"):
-                console.print(f"[bold]Query:[/bold]      {query}")
+                console.print("[bold]Query:[/bold]     ", Text(str(query)))
             if task_run_id := settings.get("task_run_id"):
                 console.print(f"[bold]Task run:[/bold]   {task_run_id}")
             if webhook := result.get("webhook"):
@@ -4213,7 +4228,7 @@ def monitor_events(
                     ev_id = ""
                     date = ""
                     summary = ""
-                table.add_row(ev_type, ev_id, date, summary)
+                table.add_row(ev_type, ev_id, date, Text(summary))
 
             console.print(table)
             if next_cursor := result.get("next_cursor"):

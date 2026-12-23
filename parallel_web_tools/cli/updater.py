@@ -361,8 +361,11 @@ def handle_deprecation_notices(current_version: str, notices: list, console) -> 
     if not notices:
         return None
 
+    def print_notice(text: str) -> None:
+        console.print(text, style="yellow", markup=False, highlight=False, soft_wrap=True)
+
     for notice in notices:
-        console.print(f"[yellow][deprecated] {_describe_notice(notice)}[/yellow]", highlight=False)
+        print_notice(f"[deprecated] {_describe_notice(notice)}")
 
     method = detect_install_method()
     try:
@@ -386,15 +389,13 @@ def handle_deprecation_notices(current_version: str, notices: list, console) -> 
 
     command = UPDATE_COMMANDS[method]
     if newer_available:
-        console.print(
-            f"[yellow][parallel-cli] UPDATE REQUIRED: parallel-cli v{current_version} calls deprecated "
-            f"Parallel APIs. v{latest} is available. Update with: {command}[/yellow]",
-            highlight=False,
+        print_notice(
+            f"[parallel-cli] UPDATE REQUIRED: parallel-cli v{current_version} calls deprecated "
+            f"Parallel APIs. v{latest} is available. Update with: {command}"
         )
     else:
-        console.print(
-            f"[yellow][parallel-cli] parallel-cli v{current_version} calls deprecated Parallel APIs. "
-            f"Update when a newer release is available: {command}[/yellow]",
-            highlight=False,
+        print_notice(
+            f"[parallel-cli] parallel-cli v{current_version} calls deprecated Parallel APIs. "
+            f"Update when a newer release is available: {command}"
         )
     return "notified"

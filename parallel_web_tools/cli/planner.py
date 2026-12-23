@@ -33,7 +33,7 @@ custom_style = Style(
     ]
 )
 
-console = Console()
+console = Console(emoji=False)
 
 
 def get_available_processors() -> list[str]:
@@ -228,8 +228,8 @@ def display_summary(config: dict[str, Any]):
     info_table.add_column()
 
     info_table.add_row("Source Type:", config["source_type"].upper())
-    info_table.add_row("Source:", config["source"])
-    info_table.add_row("Target:", config["target"])
+    info_table.add_row("Source:", Text(config["source"] or ""))
+    info_table.add_row("Target:", Text(config["target"] or ""))
     info_table.add_row("Processor:", config.get("processor", "core-fast"))
 
     console.print(info_table)
@@ -242,7 +242,7 @@ def display_summary(config: dict[str, Any]):
         src_table.add_column("Description")
 
         for col in config["source_columns"]:
-            src_table.add_row(col["name"], col["description"])
+            src_table.add_row(Text(col["name"] or ""), Text(col["description"] or ""))
 
         console.print(src_table)
         console.print()
@@ -256,7 +256,7 @@ def display_summary(config: dict[str, Any]):
 
         for col in config["enriched_columns"]:
             col_type = col.get("type", "str")
-            enr_table.add_row(col["name"], col_type, col["description"])
+            enr_table.add_row(Text(col["name"] or ""), Text(col_type or ""), Text(col["description"] or ""))
 
         console.print(enr_table)
         console.print()
@@ -321,7 +321,7 @@ def create_config_interactive() -> dict[str, Any]:
 
     if detected_columns:
         console.print(f"\n[bold green]Detected {len(detected_columns)} columns[/bold green]")
-        console.print(", ".join(detected_columns[:10]))
+        console.print(", ".join(detected_columns[:10]), markup=False)
         if len(detected_columns) > 10:
             console.print(f"... and {len(detected_columns) - 10} more")
 
@@ -368,7 +368,9 @@ def create_config_interactive() -> dict[str, Any]:
                 suggest_table.add_column("Description")
 
                 for col in suggested:
-                    suggest_table.add_row(col["name"], col.get("type", "str"), col["description"])
+                    suggest_table.add_row(
+                        Text(col["name"]), Text(col.get("type", "str")), Text(col["description"] or "")
+                    )
 
                 console.print(suggest_table)
                 console.print()
@@ -436,4 +438,4 @@ def save_config(config: dict[str, Any], output_path: str):
 
     console.print(f"\n[bold green]Configuration saved to {output_path}[/bold green]")
     console.print("\n[cyan]Run your enrichment with:[/cyan]")
-    console.print(f"[bold]  parallel-cli enrich run {output_path}[/bold]\n")
+    console.print(f"  parallel-cli enrich run {output_path}\n", style="bold", markup=False, soft_wrap=True)

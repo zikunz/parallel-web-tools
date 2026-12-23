@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 from datetime import date, datetime, timezone
 from unittest import mock
 
@@ -2038,8 +2039,232 @@ class TestExtractCommandMocked:
         assert error["content"] == "Internal Server Error"
 
 
+class TestTextOutputIsLiteral:
+    """Text from web pages and the API should be printed as it is, not read as Rich markup."""
+
+    TEXT = "[/w] list[str] a:id:1"
+    URL = f"https://example.com/{'long/' * 20}?item[id]=1"
+    NAMED = {"name": TEXT, "description": TEXT, "url": TEXT, "type": "list[str]", "match_status": "matched"}
+    SCHEMA = {"entity_type": TEXT, "match_conditions": [NAMED], "enrichments": [NAMED]}
+    MONITOR = {"monitor_id": "monitor_1", "settings": {"query": TEXT}}
+    EVENTS = [
+        {"event_type": "event_stream", "output": {"content": TEXT}},
+        {"event_type": "snapshot", "changed_output": {"content": TEXT}},
+        {"event_type": "error", "error_message": TEXT},
+    ]
+    ENRICH = ["enrich", "run", "--source-type", "csv", "--source", TEXT, "--target", TEXT]
+    ENRICH += ["--source-columns", json.dumps([NAMED])]
+    ID = f"run_{'0' * 60}"
+    LINK = f"https://platform.parallel.ai/{ID}"
+
+    @pytest.fixture
+    def page(self):
+        # Markdown from a page can escape its brackets.
+        excerpt = f"{self.TEXT} \\[1\\]"
+        return mock.MagicMock(
+            url=self.URL, title=self.TEXT, publish_date=None, excerpts=[excerpt], full_content=excerpt
+        )
+
+    def test_search(self, runner, mock_cli_client, page):
+        mock_cli_client.search.return_value = mock.MagicMock(results=[page])
+        result = runner.invoke(main, ["search", "query"], env={"COLUMNS": "80"})
+
+        assert result.exit_code == 0
+        lines = result.output.splitlines()
+        assert f"1. {self.TEXT}" in lines
+        assert f"   {self.URL}" in lines
+        assert f"   {self.TEXT} \\[1\\]" in lines
+
+    def test_extract(self, runner, mock_cli_client, page):
+        mock_cli_client.extract.return_value = mock.MagicMock(results=[page], errors=[])
+        result = runner.invoke(main, ["extract", self.URL, "--full-content"], env={"COLUMNS": "80"})
+
+        assert result.exit_code == 0
+        lines = result.output.splitlines()
+        assert self.TEXT in lines
+        assert self.URL in lines
+        assert f"  {self.TEXT} \\[1\\]" in lines
+        assert f"{self.TEXT} \\[1\\]" in lines
+
+    @pytest.mark.parametrize(
+        ("args", "function", "response", "count"),
+        [
+            (["findall", "ingest", "objective"], "ingest_findall", SCHEMA, 5),
+            (["findall", "run", "objective", "--dry-run"], "ingest_findall", SCHEMA, 5),
+            (["findall", "schema", "findall_1"], "get_findall_schema", SCHEMA, 7),
+            (
+                ["findall", "entity-search", "objective", "-t", "companies"],
+                "entity_search_findall",
+                {"entities": [NAMED]},
+                3,
+            ),
+            (["findall", "result", "findall_1"], "get_findall_result", {"candidates": [NAMED]}, 3),
+            (["monitor", "create", TEXT], "create_monitor", MONITOR, 1),
+            (["monitor", "get", "monitor_1"], "get_monitor", MONITOR, 1),
+            (["monitor", "list"], "list_monitors", {"monitors": [MONITOR]}, 1),
+            (["monitor", "events", "monitor_1"], "list_monitor_events", {"events": EVENTS}, 3),
+            (
+                ["enrich", "suggest", TEXT],
+                "suggest_from_intent",
+                {"title": TEXT, "processor": "core", "enriched_columns": [NAMED], "warnings": [TEXT]},
+                7,
+            ),
+            ([*ENRICH, "--intent", TEXT, "--dry-run"], "run_enrichment_from_dict", None, 5),
+            (
+                [*ENRICH, "--enriched-columns", json.dumps([NAMED]), "--dry-run"],
+                "run_enrichment_from_dict",
+                None,
+                6,
+            ),
+            ([*ENRICH, "--enriched-columns", json.dumps([NAMED])], "run_enrichment_from_dict", None, 2),
+            (["research", "run", TEXT, "--dry-run"], "run_research", None, 1),
+        ],
+    )
+    def test_other_commands(self, runner, args, function, response, count):
+        with mock.patch(f"parallel_web_tools.cli.commands.{function}", return_value=response):
+            result = runner.invoke(main, args, env={"COLUMNS": "400"})
+
+        assert result.exit_code == 0
+        assert result.output.count(self.TEXT) == count
+
+    def test_findall_run(self, runner):
+        def run(objective, on_status, **kwargs):
+            on_status("ingested", "findall_1", {"entity_type": self.TEXT})
+            return {}
+
+        commands = "parallel_web_tools.cli.commands"
+        with (
+            mock.patch(f"{commands}.ingest_findall", return_value=self.SCHEMA),
+            mock.patch(f"{commands}.create_findall_run", return_value={"findall_id": "findall_1"}),
+            mock.patch(f"{commands}.run_findall", side_effect=run),
+        ):
+            created = runner.invoke(main, ["findall", "run", "objective", "--no-wait"], env={"COLUMNS": "400"})
+            finished = runner.invoke(main, ["findall", "run", "objective"], env={"COLUMNS": "400"})
+
+        assert created.output.count(self.TEXT) == 3
+        assert finished.output.count(self.TEXT) == 1
+
+    @pytest.mark.parametrize(
+        ("args", "function"),
+        [
+            ([*ENRICH, "--enriched-columns", "[]", "--no-wait"], "run_enrichment_from_dict"),
+            (["enrich", "status", ID], "get_task_group_status"),
+            (["enrich", "poll", ID], "poll_task_group"),
+            (["research", "run", "query"], "run_research"),
+            (["research", "run", "query", "--no-wait"], "create_research_task"),
+            (["research", "status", ID], "get_research_status"),
+            (["research", "poll", ID], "poll_research"),
+        ],
+    )
+    def test_links_are_not_cut(self, runner, args, function):
+        task = {"run_id": self.ID, "status": "completed", "result_url": self.LINK, "output": {"content": {}}}
+        group = {"taskgroup_id": self.ID, "url": self.LINK, "num_runs": 1, "status_counts": {}, "is_active": False}
+        response = [] if function == "poll_task_group" else {**task, **group}
+
+        def call(*args, on_status=None, **kwargs):
+            if on_status:
+                on_status("created", self.ID)
+            return response
+
+        with (
+            runner.isolated_filesystem(),
+            mock.patch(f"parallel_web_tools.cli.commands.{function}", side_effect=call),
+        ):
+            result = runner.invoke(main, args, env={"COLUMNS": "80"})
+
+        assert result.exit_code == 0
+        links = re.findall(r"https://\S+", result.output)
+        assert links
+        assert all(link.endswith(self.ID) for link in links)
+
+    def test_suggested_json_can_be_copied(self, runner):
+        """The JSON is meant for --enriched-columns, so it must stay valid at any terminal width."""
+        columns = [{"name": "phone", "type": "str", "description": "Matches \\[0-9]+ and is one of [home, work]" * 3}]
+        suggestion = {"title": None, "processor": "core", "enriched_columns": columns, "warnings": []}
+        with mock.patch("parallel_web_tools.cli.commands.suggest_from_intent", return_value=suggestion):
+            result = runner.invoke(main, ["enrich", "suggest", "intent"], env={"COLUMNS": "80"})
+
+        assert json.loads(result.output.splitlines()[-1]) == columns
+
+    def test_login_and_citation_links_are_not_cut(self, runner, decide_response):
+        from parallel_web_tools.core.auth import DeviceCodeInfo
+
+        info = DeviceCodeInfo("device_1", "ABCD-1234", "https://e.com", self.LINK, 600, 5)
+        with mock.patch(
+            "parallel_web_tools.cli.commands.login_flow", side_effect=lambda on_device_code: on_device_code(info)
+        ):
+            result = runner.invoke(main, ["login", "--no-browser"], env={"COLUMNS": "80"})
+        assert f"Or open: {self.LINK}" in result.output
+
+        decide_response({"answer": {"type": "refusal"}}).citations[0].url = self.LINK
+        result = runner.invoke(main, ["decide", "Will it rain?"], env={"COLUMNS": "80"})
+        assert f"Example forecast — {self.LINK}" in result.output
+
+    def test_plan_summary(self, capsys, monkeypatch):
+        from parallel_web_tools.cli.planner import display_summary
+
+        monkeypatch.setenv("COLUMNS", "100")
+        columns = [self.NAMED]
+        display_summary(
+            {
+                "source_type": "csv",
+                "source": self.TEXT,
+                "target": self.TEXT,
+                "source_columns": columns,
+                "enriched_columns": columns,
+            }
+        )
+
+        output = capsys.readouterr().out
+        assert output.count(self.TEXT) == 6
+        assert "list[str] │" in output
+
+    def test_plan_summary_after_a_cancelled_prompt(self, capsys):
+        """Prompts return None when they are cancelled."""
+        from parallel_web_tools.cli.planner import display_summary
+
+        columns = [{"name": "ceo", "description": None, "type": None}]
+        display_summary(
+            {
+                "source_type": "csv",
+                "source": None,
+                "target": None,
+                "source_columns": columns,
+                "enriched_columns": columns,
+            }
+        )
+
+        assert capsys.readouterr().out.count("ceo") == 2
+
+    def test_plan_names_the_saved_file(self, capsys, monkeypatch, tmp_path):
+        from parallel_web_tools.cli.planner import save_config
+
+        monkeypatch.setenv("COLUMNS", "80")
+        path = tmp_path / f"[draft]{self.ID}.yaml"
+        save_config({}, str(path))
+
+        assert f"  parallel-cli enrich run {path}\n" in capsys.readouterr().out
+
+    def test_error_message(self, runner, mock_cli_client):
+        # An error can end with a command to copy, so it should not be wrapped either.
+        message = f"{self.TEXT}\nparallel-cli enrich poll {self.ID} --output {self.ID}.json"
+        mock_cli_client.search.side_effect = ValueError(message)
+        result = runner.invoke(main, ["search", "query"], env={"COLUMNS": "80"})
+
+        assert result.exit_code == EXIT_API_ERROR
+        assert f"Error: {message}" in result.output
+
+
 class TestEnrichDeploySnowflake:
     """Tests for the enrich deploy command Snowflake path."""
+
+    def test_missing_integration_names_the_extra_to_install(self, runner, monkeypatch):
+        """Should print the complete command, including the extra in brackets."""
+        monkeypatch.setitem(sys.modules, "parallel_web_tools.integrations.snowflake", None)
+        monkeypatch.setenv("PARALLEL_API_KEY", "test-key")
+        result = runner.invoke(main, ["enrich", "deploy", "--system", "snowflake", "--account", "a", "--user", "u"])
+
+        assert "pip install parallel-web-tools[snowflake]" in result.output
 
     def test_deploy_snowflake_missing_account(self, runner):
         """Should error without --account for Snowflake."""

@@ -264,6 +264,24 @@ class TestCliIntegration:
         assert "UPDATE REQUIRED" in result.stderr
         assert "pip install --upgrade parallel-web-tools" in result.stderr
 
+    @pytest.mark.parametrize("latest", ["v99.0.0", "v0.0.1"])
+    def test_notice_is_not_read_as_markup(self, state_dir, latest):
+        """The labels are in brackets, which Rich would drop."""
+        from parallel_web_tools.cli.commands import main
+
+        warning = mock.Mock(type="deprecation_warning", message="This endpoint is deprecated.", detail=None)
+        client = mock.Mock()
+        client.search.return_value = self._search_result([warning])
+        with (
+            mock.patch("parallel_web_tools.core.auth.get_client", return_value=client),
+            mock.patch.object(updater, "detect_install_method", return_value="pip"),
+            mock.patch.object(updater, "_fetch_latest_release", return_value={"tag_name": latest}),
+        ):
+            result = CliRunner().invoke(main, ["search", "q", "--json"])
+
+        assert "[deprecated] This endpoint is deprecated." in result.stderr
+        assert "[parallel-cli] " in result.stderr
+
     def test_no_notice_when_not_deprecated(self, state_dir):
         from parallel_web_tools.cli.commands import main
 
