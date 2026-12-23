@@ -1033,10 +1033,8 @@ class TestWriteJsonOutput:
         file_data = json.loads(output_file.read_text())
         assert file_data == data
 
-        # stdout should contain the JSON data
-        captured = capsys.readouterr().out
-        assert '"result"' in captured
-        assert '"ok"' in captured
+        # stdout should contain only the JSON data
+        assert json.loads(capsys.readouterr().out) == data
 
     def test_write_neither(self, tmp_path, capsys):
         """Should do nothing when no output_file and output_json is False."""
@@ -2345,6 +2343,17 @@ class TestEnrichPollCommand:
         data = json.loads(output_file.read_text())
         assert len(data) == 1
         assert data[0]["output"]["ceo"] == "CEO A"
+
+    def test_enrich_poll_json_output_and_file(self, runner, tmp_path):
+        """Should keep stdout parseable when results are also saved to a file."""
+        results = [{"input": {"company": "A"}, "output": {"ceo": "CEO A"}}]
+        output_file = tmp_path / "results.json"
+        with mock.patch("parallel_web_tools.cli.commands.poll_task_group", return_value=results):
+            result = runner.invoke(main, ["enrich", "poll", "tgrp_poll_123", "--json", "-o", str(output_file)])
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == results
+        assert json.loads(output_file.read_text()) == results
 
     def test_enrich_poll_timeout(self, runner):
         """Should exit with timeout code on TimeoutError."""

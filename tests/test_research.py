@@ -640,6 +640,14 @@ class TestResearchRunCommand:
         assert result.exit_code == 0
         assert "--text" in result.output
 
+    def test_research_run_warns_about_truncation_on_stderr(self, runner):
+        """Should keep stdout parseable when a long query is truncated."""
+        result = runner.invoke(main, ["research", "run", "a" * 15_001, "--dry-run", "--json"])
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["query_length"] == 15_000
+        assert "Query truncated from 15001 to 15,000 characters" in result.stderr
+
     def test_research_run_dry_run_shows_schema(self, runner):
         """Should show output_schema in dry run output."""
         result = runner.invoke(main, ["research", "run", "What is AI?", "--dry-run", "--text"])

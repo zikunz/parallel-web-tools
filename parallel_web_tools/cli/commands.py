@@ -329,7 +329,8 @@ def write_json_output(data: dict[str, Any], output_file: str | None, output_json
     if output_file:
         with open(output_file, "w") as f:
             json.dump(data, f, indent=2)
-        console.print(f"[dim]Results saved to {output_file}[/dim]\n")
+        if not output_json:
+            console.print(f"[dim]Results saved to {output_file}[/dim]\n")
 
     if output_json:
         print(json.dumps(data, indent=2))
@@ -2338,7 +2339,8 @@ def enrich_poll(
         if output_file:
             with open(output_file, "w") as f:
                 json.dump(results, f, indent=2)
-            console.print(f"[dim]Results saved to {output_file}[/dim]\n")
+            if not output_json:
+                console.print(f"[dim]Results saved to {output_file}[/dim]\n")
 
         if output_json:
             print(json.dumps(results, indent=2))
@@ -2620,7 +2622,7 @@ def research_run(
         raise click.UsageError("Provide a QUERY argument or use --input-file.")
 
     if len(query) > 15000:
-        console.print(f"[yellow]Warning: Query truncated from {len(query)} to 15,000 characters[/yellow]")
+        click.echo(f"Warning: Query truncated from {len(query)} to 15,000 characters", err=True)
         query = query[:15000]
 
     if dry_run:
