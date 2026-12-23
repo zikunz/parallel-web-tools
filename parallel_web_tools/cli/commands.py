@@ -527,10 +527,13 @@ def _auto_update():
         return
 
     try:
+        # Hand over the command's output first. It would be lost if the process is killed during the update.
+        sys.stdout.flush()
         notification = check_for_update_notification(__version__, save_state=True)
         if notification:
-            console.print()
-            download_and_install_update(__version__, console)
+            stderr = Console(stderr=True)
+            stderr.print()
+            download_and_install_update(__version__, stderr)
     except Exception:
         # Silently ignore errors - don't disrupt user's workflow
         pass
@@ -546,6 +549,10 @@ def _handle_deprecations():
         return
     clear_notices()
     try:
+        sys.stdout.flush()  # An update may follow, see _auto_update().
+    except Exception:
+        pass
+    try:
         handle_deprecation_notices(__version__, notices, Console(stderr=True))
     except Exception:
         pass
@@ -555,7 +562,9 @@ def _handle_deprecations():
 @click.version_option(version=__version__, prog_name="parallel-cli")
 def main():
     """Parallel CLI - Search, research, enrich, monitor, and recall the web."""
-    pass
+    from parallel_web_tools.cli.updater import lock_install
+
+    lock_install()
 
 
 @main.result_callback()

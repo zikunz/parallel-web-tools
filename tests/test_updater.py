@@ -1,8 +1,21 @@
 """Tests for the CLI auto-updater module."""
 
+import errno
+import io
 import json
+import os
+import shutil
+import stat
+import sys
 import time
+import zipfile
+from pathlib import Path
 from unittest import mock
+
+import httpx
+import pytest
+
+from parallel_web_tools.cli import updater
 
 
 class TestVersionComparison:
@@ -441,3 +454,310 @@ class TestDownloadAndInstallUpdate:
 
         # The bin dir should NOT have had archive contents dumped into it
         assert not (bin_dir / "parallel-cli" / "parallel-cli").exists()
+
+
+OLD_INSTALL = {"parallel-cli": "old exe", "_internal/base.txt": "old lib", "unrelated-tool": "not ours"}
+
+
+@pytest.fixture
+def install(tmp_path, monkeypatch):
+    """An installed CLI and a release archive that updates it."""
+    pytest.importorskip("fcntl", reason="Windows updates take a different path")
+    install_dir = tmp_path / "bin"
+    for name, content in OLD_INSTALL.items():
+        path = install_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    archive = tmp_path / "release.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for name, content, mode in (
+            ("_internal/Python", "Python.framework/Python", stat.S_IFLNK | 0o755),
+            ("_internal/Python.framework/Python", "new runtime", stat.S_IFREG | 0o755),
+            ("_internal/base.txt", "new lib", stat.S_IFREG | 0o644),
+            ("parallel-cli", "new exe", stat.S_IFREG | 0o755),
+        ):
+            info = zipfile.ZipInfo(f"parallel-cli/{name}")
+            info.create_system = 3
+            info.external_attr = mode << 16
+            zf.writestr(info, content)
+
+    response = mock.MagicMock()
+    response.__enter__.return_value.iter_bytes.return_value = [archive.read_bytes()]
+    release = {
+        "tag_name": "v99.0.0",
+        "assets": [{"name": "parallel-cli-linux-x64.zip", "browser_download_url": "https://example.com/release.zip"}],
+    }
+    monkeypatch.setattr(updater, "_fetch_latest_release", lambda timeout=10: release)
+    monkeypatch.setattr(updater, "get_platform", lambda: "linux-x64")
+    monkeypatch.setattr(updater, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(updater, "UPDATE_STATE_FILE", tmp_path / "update-state.json")
+    monkeypatch.setattr(updater, "_updated_this_process", False)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("httpx.stream", lambda *args, **kwargs: response)
+    monkeypatch.setattr(sys, "executable", str(install_dir / "parallel-cli"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    return install_dir
+
+
+def installed_files(install_dir):
+    return {str(p.relative_to(install_dir)): p.read_text() for p in install_dir.rglob("*") if p.is_file()}
+
+
+@pytest.fixture
+def other_command(install, monkeypatch):
+    """Another command that is running from the same install, as a function that starts or ends it."""
+    import fcntl
+
+    monkeypatch.setattr(updater, "_install_lock", None)
+    updater.lock_install()
+    # flock belongs to the open file, so a second open acts like another process.
+    fd = os.open(install, os.O_RDONLY)
+
+    def set_running(running):
+        fcntl.flock(fd, (fcntl.LOCK_SH if running else fcntl.LOCK_UN) | fcntl.LOCK_NB)
+
+    set_running(True)
+    yield set_running
+    os.close(fd)
+    assert updater._install_lock is not None
+    os.close(updater._install_lock)
+
+
+class TestReplaceInstall:
+    """The CLI must still start after an update, whatever happens during it."""
+
+    def test_keeps_symlinks(self, install):
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+
+        runtime = install / "_internal" / "Python"
+        assert os.readlink(runtime) == "Python.framework/Python"
+        assert runtime.read_text() == "new runtime"
+        assert os.access(install / "parallel-cli", os.X_OK)
+
+    def test_replaces_only_what_the_archive_contains(self, install):
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+
+        assert installed_files(install) == {
+            "_internal/Python": "new runtime",
+            "_internal/Python.framework/Python": "new runtime",
+            "_internal/base.txt": "new lib",
+            "parallel-cli": "new exe",
+            "unrelated-tool": "not ours",
+        }
+
+    def test_full_disk_keeps_the_current_version(self, install, monkeypatch):
+        monkeypatch.setattr("shutil.copytree", mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left on device")))
+
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is False
+        assert installed_files(install) == OLD_INSTALL
+
+    @pytest.mark.parametrize("failing_move", [1, 2, 3, 4])
+    def test_failed_move_restores_the_current_version(self, install, monkeypatch, failing_move):
+        real_rename = os.rename
+        moves = 0
+
+        def rename(src, dst):
+            nonlocal moves
+            moves += 1
+            if moves == failing_move:
+                raise OSError(errno.EIO, "Input/output error")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(os, "rename", rename)
+
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is False
+        assert moves >= failing_move
+        assert installed_files(install) == OLD_INSTALL
+
+    @pytest.fixture
+    def container_image(self, install, monkeypatch):
+        """Overlay file systems refuse to rename a directory that is part of the container image."""
+        real_rename = os.rename
+
+        def rename(src, dst):
+            if Path(src) == install / "_internal":
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(os, "rename", rename)
+
+    def test_updates_a_container(self, install, container_image):
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+        assert installed_files(install)["_internal/base.txt"] == "new lib"
+
+    def test_interrupted_copy_keeps_the_current_version(self, install, container_image, monkeypatch):
+        real_copytree = shutil.copytree
+
+        def copytree(src, dst, *args, **kwargs):
+            if Path(src) == install / "_internal":
+                monkeypatch.setattr(shutil, "copytree", real_copytree)
+                Path(dst).mkdir()
+                raise KeyboardInterrupt
+            return real_copytree(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copytree", copytree)
+
+        with pytest.raises(KeyboardInterrupt):
+            updater.download_and_install_update("0.0.1", mock.Mock())
+        assert installed_files(install) == OLD_INSTALL
+
+    def test_removes_files_of_a_killed_update(self, install, other_command, monkeypatch):
+        leftover = install / ".parallel-cli-update-killed"
+        leftover.mkdir()
+        other_command(False)
+
+        # Without a lock, the directory could belong to another update.
+        with monkeypatch.context() as unlocked:
+            unlocked.setattr(updater, "_install_lock", None)
+            assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+        assert leftover.exists()
+
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+        assert not list(install.glob(".parallel-cli-update-*"))
+
+    def test_does_not_download_while_another_command_is_running(self, install, other_command, monkeypatch):
+        download = mock.Mock()
+        monkeypatch.setattr("httpx.stream", download)
+
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is False
+        download.assert_not_called()
+
+    def test_command_that_starts_during_the_download_postpones_the_update(self, install, other_command, monkeypatch):
+        from parallel_web_tools.cli.commands import _auto_update
+
+        other_command(False)
+        stream = httpx.stream
+
+        def download(*args, **kwargs):
+            other_command(True)
+            return stream(*args, **kwargs)
+
+        with monkeypatch.context() as overlapping:
+            overlapping.setattr("httpx.stream", download)
+            _auto_update()
+        assert installed_files(install) == OLD_INSTALL
+
+        other_command(False)
+        assert updater.should_check_for_updates() is False
+        an_hour_later = time.time() + 3601
+        monkeypatch.setattr(time, "time", lambda: an_hour_later)
+        _auto_update()
+        assert installed_files(install)["parallel-cli"] == "new exe"
+
+    def test_command_that_waited_for_an_update_starts_again(self, install, monkeypatch):
+        """It has loaded the old version, so it cannot go on with the new files."""
+        import fcntl
+
+        update = os.open(install, os.O_RDONLY)
+        fcntl.flock(update, fcntl.LOCK_EX)
+        real_flock = fcntl.flock
+
+        def flock(fd, operation):
+            if not operation & fcntl.LOCK_NB:
+                real_flock(update, fcntl.LOCK_UN)  # The update ends while the command waits.
+            real_flock(fd, operation)
+
+        restart = mock.Mock(side_effect=SystemExit)  # The real one does not return either.
+        monkeypatch.setattr(fcntl, "flock", flock)
+        monkeypatch.setattr(os, "execve", restart)
+        monkeypatch.setattr(sys, "argv", ["parallel-cli", "search", "query"])
+
+        with pytest.raises(SystemExit):
+            updater.lock_install()
+        assert restart.call_args.args[:2] == (sys.executable, ["parallel-cli", "search", "query"])
+        os.close(update)
+
+    def test_last_running_command_does_the_update(self, install, other_command):
+        assert updater.should_check_for_updates() is False
+        assert not updater.UPDATE_STATE_FILE.exists()
+
+        other_command(False)
+        assert updater.should_check_for_updates() is True
+        # Checking must not keep other commands from starting.
+        other_command(True)
+
+    def test_deprecation_notice_does_not_start_an_update_while_another_command_is_running(
+        self, install, other_command, monkeypatch
+    ):
+        update = mock.Mock()
+        monkeypatch.setattr(updater, "download_and_install_update", update)
+        monkeypatch.setattr(updater, "detect_install_method", lambda: "standalone")
+        notice = mock.Mock(message="This endpoint is deprecated.", successor=None, link=None, sunset=None)
+
+        assert updater.handle_deprecation_notices("0.0.1", [notice], mock.Mock()) == "notified"
+        update.assert_not_called()
+
+    def test_deprecation_notice_does_not_repeat_the_download_of_a_postponed_update(
+        self, install, other_command, monkeypatch
+    ):
+        monkeypatch.setattr(updater, "detect_install_method", lambda: "standalone")
+        notice = mock.Mock(message="This endpoint is deprecated.", successor=None, link=None, sunset=None)
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is False
+        other_command(False)
+
+        assert updater.handle_deprecation_notices("0.0.1", [notice], mock.Mock()) == "notified"
+        an_hour_later = time.time() + 3601
+        monkeypatch.setattr(time, "time", lambda: an_hour_later)
+        assert updater.handle_deprecation_notices("0.0.1", [notice], mock.Mock()) == "updated"
+
+    def test_updates_when_the_file_system_cannot_lock(self, install, other_command, monkeypatch):
+        import fcntl
+
+        real_flock = fcntl.flock
+
+        def flock(fd, operation):
+            if operation & fcntl.LOCK_EX:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", flock)
+
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+
+    def test_updates_when_the_lock_stops_working(self, install, other_command, monkeypatch):
+        import fcntl
+
+        monkeypatch.setattr(fcntl, "flock", mock.Mock(side_effect=OSError(errno.ENOLCK, "No locks available")))
+
+        assert updater.should_check_for_updates() is True
+        assert updater.download_and_install_update("0.0.1", mock.Mock()) is True
+
+    def test_auto_update_keeps_stdout_clean(self, install, capsys):
+        from parallel_web_tools.cli.commands import _auto_update
+
+        _auto_update()
+
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "Updated to v99.0.0" in output.err
+
+    @pytest.mark.parametrize("start_update", ["_auto_update", "_handle_deprecations"])
+    def test_output_is_handed_over_before_an_update(self, install, monkeypatch, start_update):
+        """A command killed during the update must not lose the result it already has."""
+        from parallel_web_tools.cli import commands
+
+        pipe = io.BytesIO()
+        received = []
+        notice = mock.Mock(message="This endpoint is deprecated.", successor=None, link=None, sunset=None)
+        monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(pipe))
+        monkeypatch.setattr("parallel_web_tools.core.deprecation.get_notices", lambda: [notice])
+        monkeypatch.setattr(updater, "_fetch_latest_release", lambda timeout: received.append(pipe.getvalue()))
+
+        print("result")
+        getattr(commands, start_update)()
+
+        assert received == [b"result\n"]
+
+    def test_deprecation_notice_is_shown_when_stdout_is_closed(self, monkeypatch, capsys):
+        """For example in `parallel-cli search query | head`."""
+        from parallel_web_tools.cli.commands import _handle_deprecations
+
+        notice = mock.Mock(message="This endpoint is deprecated.", successor=None, link=None, sunset=None)
+        monkeypatch.setattr("parallel_web_tools.core.deprecation.get_notices", lambda: [notice])
+        monkeypatch.setattr(updater, "_latest_version_for_deprecation", lambda: None)
+        monkeypatch.setattr(sys, "stdout", mock.Mock(flush=mock.Mock(side_effect=BrokenPipeError)))
+
+        _handle_deprecations()
+
+        assert "This endpoint is deprecated." in capsys.readouterr().err
