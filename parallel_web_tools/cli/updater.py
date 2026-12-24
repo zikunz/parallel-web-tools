@@ -1,6 +1,8 @@
 """Auto-update checker for standalone CLI."""
 
+import contextlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -15,6 +17,9 @@ UPDATE_STATE_FILE = CONFIG_DIR / "update-state.json"
 
 # Set once this process installed an update, so it is not installed twice.
 _updated_this_process = False
+
+# Directory in the install directory that holds one directory per version.
+VERSIONS_DIR = "parallel-cli-versions"
 
 
 def _load_json_file(path: Path) -> dict:
@@ -138,6 +143,67 @@ def get_platform() -> str | None:
     return None
 
 
+def _extract_archive(archive_path: Path, dest: Path) -> None:
+    """Extract a release archive with its symlinks, which zipfile writes as text files."""
+    import stat
+    import zipfile
+
+    links = []
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            path = Path(zf.extract(info, dest))
+            if stat.S_ISLNK(info.external_attr >> 16):
+                links.append(path)
+
+    # Create links last so that no entry is written through one.
+    for path in links:
+        target = path.read_text()
+        path.unlink()
+        path.symlink_to(target)
+
+
+def _install_version(new_cli_dir: Path, install_dir: Path, version: str) -> None:
+    """Put the new version next to the running one, then switch to it with a single rename.
+
+    A frozen CLI imports modules from its own files while it runs, so commands
+    would crash if an update replaced the files that they were started from.
+    """
+    import shutil
+    import tempfile
+
+    # Homebrew, npm and older installers put the files directly in the install directory.
+    if install_dir.parent.name == VERSIONS_DIR:
+        install_dir = install_dir.parent.parent
+    versions = install_dir / VERSIONS_DIR
+
+    # PyInstaller resolved this path at startup, so it does not follow a later update.
+    running = Path(sys.executable).parent
+    current = (install_dir / "parallel-cli").resolve().parent
+    if current != running and current.name.split("-")[0] == f"v{version}":
+        return  # Another command installed this version in the meantime.
+
+    versions.mkdir(exist_ok=True)
+    new = Path(tempfile.mkdtemp(prefix=f"v{version}-", dir=versions))
+    link = new / "link"
+    try:
+        shutil.copytree(new_cli_dir, new, symlinks=True, dirs_exist_ok=True)
+        link.symlink_to(Path(VERSIONS_DIR, new.name, "parallel-cli"))
+        os.replace(link, install_dir / "parallel-cli")
+    except BaseException:
+        # Ctrl+C can also arrive right after the switch.
+        if (install_dir / "parallel-cli").resolve().parent != new:
+            shutil.rmtree(new, ignore_errors=True)
+        raise
+
+    # Other commands may still use the running version. Older ones were replaced by an earlier update.
+    if running.parent == versions:
+        with contextlib.suppress(OSError):  # Another update may be removing them too.
+            for path in (*install_dir.glob("_internal"), *versions.iterdir()):
+                # Not the modification time, because that can come from an archive.
+                if path != new and os.path.getctime(path) < os.path.getctime(running):
+                    shutil.rmtree(path, ignore_errors=True)
+
+
 def download_and_install_update(current_version: str, console, force: bool = False) -> bool:
     """Download and install the latest update.
 
@@ -152,7 +218,6 @@ def download_and_install_update(current_version: str, console, force: bool = Fal
     import platform
     import shutil
     import tempfile
-    import zipfile
 
     import httpx
 
@@ -225,8 +290,7 @@ def download_and_install_update(current_version: str, console, force: bool = Fal
             # Extract archive
             console.print("[dim]Installing...[/dim]")
             extract_dir = tmp_path / "extracted"
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                zf.extractall(extract_dir)
+            _extract_archive(archive_path, extract_dir)
 
             # Find the current executable location (resolve symlinks so we
             # update the real install dir, not e.g. ~/.local/bin/)
@@ -252,25 +316,12 @@ def download_and_install_update(current_version: str, console, force: bool = Fal
                 console.print("[dim]Please restart the CLI to use the new version[/dim]")
                 _mark_updated()
             else:
-                # On Unix, we can replace files while running
-                for item in new_cli_dir.iterdir():
-                    dest = install_dir / item.name
-                    if dest.exists():
-                        if dest.is_dir():
-                            shutil.rmtree(dest)
-                        else:
-                            dest.unlink()
-                    if item.is_dir():
-                        shutil.copytree(str(item), str(dest))
-                    else:
-                        shutil.copy2(str(item), str(dest))
+                # zipfile doesn't preserve Unix permissions, so we need to
+                # set the executable bit (equivalent to chmod +x)
+                main_exe = new_cli_dir / "parallel-cli"
+                main_exe.chmod(main_exe.stat().st_mode | 0o111)
 
-                # zipfile.extractall() doesn't preserve Unix permissions, so we
-                # need to set the executable bit (equivalent to chmod +x)
-                main_exe = install_dir / "parallel-cli"
-                if main_exe.exists():
-                    main_exe.chmod(main_exe.stat().st_mode | 0o111)
-
+                _install_version(new_cli_dir, install_dir, latest_version)
                 console.print(f"[green]Updated to v{latest_version}[/green]")
                 _mark_updated()
 

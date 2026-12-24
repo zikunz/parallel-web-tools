@@ -259,7 +259,14 @@ main() {
     unzip -q "$tmp_archive" -d "$tmp_dir"
 
     # Move to install directory
-    mv "${tmp_dir}/parallel-cli" "$INSTALL_DIR"
+    if [[ "$platform" == windows-* ]]; then
+        mv "${tmp_dir}/parallel-cli" "$INSTALL_DIR"
+    else
+        # Each version has its own directory, so that an update never replaces files that are in use
+        mkdir -p "${INSTALL_DIR}/parallel-cli-versions"
+        mv "${tmp_dir}/parallel-cli" "${INSTALL_DIR}/parallel-cli-versions/${VERSION}"
+        ln -s "parallel-cli-versions/${VERSION}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
+    fi
     rm -rf "$tmp_dir"
 
     # Create symlink in bin directory

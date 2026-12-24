@@ -1,5 +1,6 @@
 """CLI commands for Parallel."""
 
+import contextlib
 import csv
 import json
 import logging
@@ -510,6 +511,12 @@ def suggest_from_intent(
 # =============================================================================
 
 
+def _flush_stdout():
+    """Hand over the output of the command. A kill during the update that follows would lose it."""
+    with contextlib.suppress(Exception):  # Nobody may be reading stdout any more
+        sys.stdout.flush()
+
+
 def _auto_update():
     """Check for updates and auto-install if available.
 
@@ -526,11 +533,13 @@ def _auto_update():
     if not should_check_for_updates():
         return
 
+    _flush_stdout()
     try:
         notification = check_for_update_notification(__version__, save_state=True)
         if notification:
-            console.print()
-            download_and_install_update(__version__, console)
+            stderr = Console(stderr=True)
+            stderr.print()
+            download_and_install_update(__version__, stderr)
     except Exception:
         # Silently ignore errors - don't disrupt user's workflow
         pass
@@ -545,6 +554,7 @@ def _handle_deprecations():
     if not notices:
         return
     clear_notices()
+    _flush_stdout()
     try:
         handle_deprecation_notices(__version__, notices, Console(stderr=True))
     except Exception:
