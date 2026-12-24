@@ -1113,6 +1113,39 @@ class TestProcessJson:
         raw = target_file.read_text()
         assert "  " in raw  # indented
 
+    def test_write_dates(self, tmp_path):
+        """Should write enriched dates and datetimes in ISO 8601 format."""
+        from datetime import date, datetime, timezone
+
+        from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+        from parallel_web_tools.processors.json import process_json
+
+        source_file = tmp_path / "input.json"
+        target_file = tmp_path / "output.json"
+        source_file.write_text(json.dumps([{"company": "Google"}]))
+
+        schema = InputSchema(
+            source=str(source_file),
+            target=str(target_file),
+            source_type=SourceType.JSON,
+            source_columns=[Column("company", "Company name")],
+            enriched_columns=[Column("founded", "Founding date", "date"), Column("ipo", "Time of the IPO", "datetime")],
+        )
+
+        with mock.patch("parallel_web_tools.processors.json.run_tasks") as mock_run:
+            mock_run.return_value = [
+                {
+                    "company": "Google",
+                    "founded": date(1998, 9, 4),
+                    "ipo": datetime(2004, 8, 19, 13, 30, tzinfo=timezone.utc),
+                }
+            ]
+            process_json(schema)
+
+        assert json.loads(target_file.read_text()) == [
+            {"company": "Google", "founded": "1998-09-04", "ipo": "2004-08-19T13:30:00+00:00"}
+        ]
+
     def test_no_wait_returns_task_group(self, tmp_path):
         """Should return task group info when no_wait=True."""
         from parallel_web_tools.core.schema import Column, InputSchema, SourceType

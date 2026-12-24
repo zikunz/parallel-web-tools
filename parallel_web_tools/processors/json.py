@@ -34,6 +34,6 @@ def process_json(
 
     # Write results to target JSON
     with open(schema.target, "w") as f:
-        json.dump(output_rows, f, indent=2)
+        json.dump(output_rows, f, indent=2, default=lambda value: value.isoformat())  # For dates and datetimes
 
     return None
