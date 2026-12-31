@@ -21,7 +21,7 @@ def process_csv(
     # Read all rows from CSV
     data = []
     with open(schema.source) as f:
-        csv_reader = csv.DictReader(f)
+        csv_reader = csv.DictReader(f, restval="")  # A row can have fewer cells than the header
         for row in csv_reader:
             data.append(dict(row))
 

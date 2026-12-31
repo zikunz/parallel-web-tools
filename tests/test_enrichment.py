@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from pydantic import create_model
 
 from parallel_web_tools.core.auth import resolve_api_key
 from parallel_web_tools.core.batch import (
@@ -18,6 +19,7 @@ from parallel_web_tools.core.batch import (
     poll_task_group,
     run_tasks,
 )
+from parallel_web_tools.core.runner import run_enrichment_from_dict
 
 
 class TestResolveApiKey:
@@ -841,6 +843,127 @@ class TestRunTasks:
         assert "insertion_timestamp" in results[0]
 
 
+@pytest.fixture
+def client():
+    """A client whose runs complete at once. Tests can change the answers, and which runs come back."""
+    client = mock.MagicMock(answer=lambda row: {"ceo": f"CEO of {json.dumps(row)}"}, returned=lambda runs: runs)
+    client.task_group.retrieve.return_value.status.is_active = False
+    runs = []
+
+    def add_runs(taskgroup_id, *, default_task_spec, inputs):
+        runs.extend({"run_id": f"trun_{number}", **run} for number, run in enumerate(inputs, len(runs)))
+        return SimpleNamespace(run_ids=[run["run_id"] for run in runs[-len(inputs) :]])
+
+    def event(run):
+        row = json.loads(json.dumps(run.get("input")), parse_int=float)  # Like the API, return integers as floats
+        return SimpleNamespace(
+            type="task_run.state",
+            run=SimpleNamespace(run_id=run.get("run_id"), status="completed", metadata=run.get("metadata")),
+            input=SimpleNamespace(input=row) if "input" in run else None,
+            output=SimpleNamespace(content=client.answer(run.get("input"))),
+        )
+
+    client.task_group.add_runs.side_effect = add_runs
+    client.task_group.get_runs.side_effect = lambda *args, **kwargs: [event(run) for run in client.returned(runs)]
+    with mock.patch("parallel_web_tools.core.batch.create_client", return_value=client):
+        yield client
+
+
+def enrich(tmp_path, source_type, text, enriched=None, **kwargs):
+    """Enrich a source file that has this text, and return the path of the target."""
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_text(text)
+    config = {
+        "source": str(source),
+        "target": str(target),
+        "source_type": source_type,
+        "source_columns": [{"name": name, "description": name} for name in ("company", "employees")],
+        "enriched_columns": enriched or [{"name": "ceo", "description": "CEO name"}],
+        "processor": "base",
+    }
+    run_enrichment_from_dict(config, **kwargs)
+    return target
+
+
+class TestSourceValues:
+    """Tests for source values that are not strings."""
+
+    def test_json_rows_keep_their_values(self, tmp_path, client, caplog):
+        """Should write each value as it is in the file, and null for a column that a row lacks."""
+        values = ["", "120", 0, 120, 2**53 + 1, 0.5, False, True, None, [], [1, {"min": None, "max": 200}]]
+        rows = [{}, {"company": "Acme"}, *({"company": "Acme", "employees": value, "note": 1} for value in values)]
+
+        results = json.loads(enrich(tmp_path, "json", json.dumps(rows)).read_text())
+
+        expected = [[row.get("company"), row.get("employees"), f"CEO of {json.dumps(row)}"] for row in rows]
+        # As text, because 120 == 120.0 and True == 1 in Python
+        assert json.dumps([list(row.values())[:3] for row in results]) == json.dumps(expected)
+        assert list(results[0]) == ["company", "employees", "ceo", "batch_id", "insertion_timestamp"]
+        assert "WARNING" not in caplog.text
+
+    def test_json_rows_that_are_left_out(self, tmp_path, client, caplog):
+        """Should warn about rows that are not objects or are nested too deeply, and write the others."""
+        nested = json.loads("[" * 300 + "]" * 300)
+        rows = [None, "Initech", {"company": "Acme", "employees": nested}, {"company": "Globex", "employees": "7"}]
+
+        results = json.loads(enrich(tmp_path, "json", json.dumps(rows)).read_text())
+
+        assert [row["company"] for row in results] == ["Globex"]
+        assert caplog.text.count("Failed to parse result") == 3
+        assert caplog.text.count("Input should be a valid dictionary") == 2
+
+    @pytest.mark.parametrize("no_wait", [True, False])
+    def test_json_columns_that_no_row_has(self, tmp_path, client, caplog, no_wait):
+        """Should warn, because a name may be misspelled. A file without objects has no such problem."""
+        for text in ("[]", '["Acme"]', '[{"Company": "Acme"}]', '[{"Company": "Acme"}, {"employees": null}]'):
+            enrich(tmp_path, "json", text, no_wait=no_wait)
+
+        assert [record.getMessage() for record in caplog.records if "No source row" in record.getMessage()] == [
+            "No source row has these columns: ['company', 'employees']",
+            "No source row has these columns: ['company']",
+        ]
+
+    def test_csv_rows_with_fewer_or_more_cells_than_the_header(self, tmp_path, client):
+        """Should leave the missing cells empty, and ignore the cells without a name."""
+        target = enrich(tmp_path, "csv", "company,employees,note\nAcme\nGlobex,120,2,3\n")
+
+        cells = [line.split(",")[:2] for line in target.read_text().splitlines()]
+        assert cells == [["company", "employees"], ["Acme", ""], ["Globex", "120"]]
+
+    def test_answers_stay_with_their_rows(self, tmp_path, client):
+        """Should find the row of each run in any order, and twice if the SDK has repeated a request."""
+        # More rows than fit in one request. Many of the numbers are equal as floats.
+        rows = [{"company": "Acme", "employees": 2**53 + i} for i in range(101)]
+        client.returned = lambda runs: runs[::-1] * 2
+
+        results = json.loads(enrich(tmp_path, "json", json.dumps(rows), previous_interaction_id="trun").read_text())
+
+        expected = [(row["employees"], f"CEO of {json.dumps(row)}") for row in rows[::-1]] * 2
+        assert [(row["employees"], row["ceo"]) for row in results] == expected
+        last = {"input": rows[100], "metadata": {"row": "100"}, "processor": "base", "previous_interaction_id": "trun"}
+        assert client.task_group.add_runs.call_args.kwargs["inputs"] == [last]
+
+    def test_runs_that_come_back_changed(self, client, caplog):
+        """Should keep valid values whatever the number is, and replace others only if the number is known."""
+        client.returned = lambda runs: [
+            {"input": {"n": "7"}},
+            {"input": {"n": "8"}, "metadata": {"row": "0"}},
+            {"metadata": {"row": "0"}},
+            {"input": {"n": "x"}},
+            {"input": {"n": "x"}, "metadata": {"other": "0"}},
+            {"input": {"n": "x"}, "metadata": {"row": "-1"}},
+            {"input": {"n": "x"}, "metadata": "0"},
+        ]
+        Input, Output = create_model("Input", n=(int, ...), city=(str, "Oslo")), create_model("Output", ceo=(str, ...))
+
+        results = run_tasks([{"n": "many"}], Input, Output)
+        assert [(row["n"], row["city"]) for row in results] == [(7, "Oslo"), (8, "Oslo")]
+
+        results = run_tasks([{"n": "many"}], Input, Output, keep_invalid_input=True)
+        assert [(row["n"], row["city"]) for row in results] == [(7, "Oslo"), (8, "Oslo"), ("many", None)]
+        assert caplog.text.count("Input should be a valid integer") == 7
+
+
 class TestCreateTaskGroup:
     """Tests for create_task_group function."""
 
@@ -1112,6 +1235,20 @@ class TestProcessJson:
         # Verify indent=2 formatting
         raw = target_file.read_text()
         assert "  " in raw  # indented
+
+    def test_write_dates(self, tmp_path, client):
+        """Should write date and datetime answers in ISO 8601 format."""
+        client.answer = lambda row: {"founded": "1998-09-04", "ipo": "2004-08-19T13:30:00Z"}
+        enriched = [
+            {"name": "founded", "description": "Founding date", "type": "date"},
+            {"name": "ipo", "description": "Time of the IPO", "type": "datetime"},
+        ]
+        rows = '[{"company": "Acme", "employees": "120"}, {"company": "Globex", "employees": "7"}]'
+
+        results = json.loads(enrich(tmp_path, "json", rows, enriched).read_text())
+
+        dates = ("1998-09-04", "2004-08-19T13:30:00+00:00")
+        assert [(row["founded"], row["ipo"]) for row in results] == [dates, dates]
 
     def test_no_wait_returns_task_group(self, tmp_path):
         """Should return task group info when no_wait=True."""

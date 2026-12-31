@@ -10,6 +10,9 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic import BaseModel, RootModel, ValidationError
+from pydantic_core import to_jsonable_python
+
 from parallel_web_tools.core.auth import create_client
 from parallel_web_tools.core.user_agent import ClientSource
 
@@ -256,8 +259,9 @@ def create_task_group(
     logger.info(f"Created taskgroup id {taskgroup_id}")
 
     # Build run input helper
-    def _make_run_input(row: dict[str, Any]) -> RunInputParam:
-        entry: RunInputParam = {"input": row, "processor": processor}
+    def _make_run_input(number: int, row: dict[str, Any]) -> RunInputParam:
+        # The metadata comes back with the run, so that run_tasks can find the row that was sent.
+        entry: RunInputParam = {"input": row, "processor": processor, "metadata": {"row": str(number)}}
         if previous_interaction_id:
             entry["previous_interaction_id"] = previous_interaction_id
         return entry
@@ -267,7 +271,7 @@ def create_task_group(
     total_created = 0
     for i in range(0, len(input_data), batch_size):
         batch = input_data[i : i + batch_size]
-        run_inputs: list[RunInputParam] = [_make_run_input(row) for row in batch]
+        run_inputs: list[RunInputParam] = [_make_run_input(number, row) for number, row in enumerate(batch, i)]
         response = client.task_group.add_runs(
             taskgroup_id,
             default_task_spec=task_spec,
@@ -378,6 +382,23 @@ def poll_task_group(
     return results
 
 
+def _input_or_sent_row(InputModel, event: Any, sent: dict[str, Any]) -> BaseModel:
+    """Return the input of a finished run if it is valid, and otherwise the values of the row that was sent.
+
+    Raises an error if that row is not known, is not an object, or is nested too deeply.
+    """
+    try:
+        return InputModel.model_validate(event.input.input if event.input else {})
+    except ValidationError:
+        if not sent:
+            raise
+        row = sent.get((event.run.metadata or {}).get("row", ""))
+        if not isinstance(row, dict):
+            raise
+        # Refuses more than about 250 nested levels. json.dump allows more, but if it fails, all rows are lost
+        return RootModel(to_jsonable_python({name: row.get(name) for name in InputModel.model_fields}))
+
+
 def run_tasks(
     input_data: list[dict[str, Any]],
     InputModel,
@@ -386,6 +407,8 @@ def run_tasks(
     source: ClientSource = "python",
     timeout: int = 3600,
     previous_interaction_id: str | None = None,
+    *,
+    keep_invalid_input: bool = False,
 ) -> list[Any]:
     """Run batch tasks using Pydantic models for schema.
 
@@ -394,6 +417,8 @@ def run_tasks(
     Args:
         timeout: Max seconds to wait for completion (default: 3600 = 1 hour).
         previous_interaction_id: Interaction ID from a previous task to reuse as context.
+        keep_invalid_input: Keep a row whose source values do not fit InputModel. It gets the JSON values of
+            input_data by field name (not by alias), and None for a missing one. By default, such a row is left out.
 
     Raises:
         TimeoutError: If polling expires before the group finishes. The remote group is not cancelled.
@@ -402,6 +427,9 @@ def run_tasks(
 
     batch_id = str(uuid.uuid4())
     logger.info(f"Generated batch_id: {batch_id}")
+
+    # Rows that do not fit InputModel are taken from here. The API returns integers as floats, which rounds long IDs.
+    sent = {str(number): row for number, row in enumerate(input_data)} if keep_invalid_input else {}
 
     # Create task group and add runs
     tg_info = create_task_group(
@@ -438,7 +466,7 @@ def run_tasks(
     for event in runs_stream:
         if event.type == "task_run.state" and event.output:
             try:
-                input_val = InputModel.model_validate(event.input.input if event.input else {})
+                input_val = _input_or_sent_row(InputModel, event, sent)
                 content = _parse_content(event.output.content)
                 output_val = OutputModel.model_validate(content)
                 results.append(
